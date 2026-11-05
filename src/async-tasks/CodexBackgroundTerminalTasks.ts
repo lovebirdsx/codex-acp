@@ -12,7 +12,7 @@ import {logger} from "../Logger";
 import type {ThreadBackgroundTerminal} from "./BackgroundTerminalApi";
 
 type CommandExecutionItem = Extract<ThreadItem, {type: "commandExecution"}>;
-type TerminalState = "completed" | "failed" | "stopped";
+export type TerminalState = "completed" | "failed" | "stopped";
 
 type Task = {
     threadId: string;
@@ -58,7 +58,21 @@ export class CodexBackgroundTerminalTasks {
         private readonly rootSessionId: string,
         private appServer: CodexAppServerClient,
         private readonly session: ACPSessionConnection,
+        private readonly publishAirUpdates: boolean = enabled,
+        private readonly onTasksChanged?: (ended: TerminalState | undefined, wake: boolean) => void,
     ) {}
+
+    /** The live tasks the client can see: announced and still running. */
+    get liveTaskCount(): number {
+        let count = 0;
+        for (const task of this.tasks.values()) {
+            if (task.publication !== "unpublished"
+                && (task.state === "running" || task.state === "stopping")) {
+                count += 1;
+            }
+        }
+        return count;
+    }
 
     async handleNotification(
         notification: ServerNotification,
@@ -149,7 +163,7 @@ export class CodexBackgroundTerminalTasks {
         const errors: unknown[] = [];
         for (const task of [...this.tasks.values()]) {
             try {
-                await this.finish(task, state);
+                await this.finish(task, state, false);
             } catch (error) {
                 errors.push(error);
             }
@@ -202,7 +216,7 @@ export class CodexBackgroundTerminalTasks {
                 if (task.state === "stopping") task.state = "running";
                 return false;
             }
-            await this.finish(task, "stopped");
+            await this.finish(task, "stopped", false);
             return true;
         } catch (error) {
             if (task.state === "stopping") task.state = "running";
@@ -279,6 +293,14 @@ export class CodexBackgroundTerminalTasks {
 
     private async announce(task: Task): Promise<void> {
         if (task.publication === "published") return;
+        if (!this.publishAirUpdates) {
+            // The client does not render AIR async task cards, but the task is
+            // still live for the background activity snapshot.
+            task.publication = "published";
+            this.onTasksChanged?.(undefined, false);
+            if (isTerminalState(task.state)) await this.publishTerminalState(task);
+            return;
+        }
         if (task.announcement !== null) {
             await task.announcement;
             return;
@@ -291,6 +313,7 @@ export class CodexBackgroundTerminalTasks {
             await announcement;
         } finally {
             if (task.announcement === announcement) task.announcement = null;
+            this.onTasksChanged?.(undefined, false);
         }
         if (isTerminalState(task.state)) await this.publishTerminalState(task);
     }
@@ -360,12 +383,15 @@ export class CodexBackgroundTerminalTasks {
         return task;
     }
 
-    private async finish(task: Task, state: TerminalState): Promise<void> {
-        if (task.state === "running" || task.state === "stopping") {
+    private async finish(task: Task, state: TerminalState, wake = true): Promise<void> {
+        const wasLive = task.state === "running" || task.state === "stopping";
+        const wasCounted = wasLive && task.publication !== "unpublished";
+        if (wasLive) {
             task.state = state;
         } else if (task.state !== state) {
             return;
         }
+        if (wasCounted) this.onTasksChanged?.(state, wake);
         if (task.announcement !== null) await task.announcement;
         if (task.publication === "published") await this.publishTerminalState(task);
         else this.forget(task);
@@ -373,6 +399,11 @@ export class CodexBackgroundTerminalTasks {
 
     private async publishTerminalState(task: Task): Promise<void> {
         if (!isTerminalState(task.state) || task.terminalPublished) return;
+        if (!this.publishAirUpdates) {
+            task.terminalPublished = true;
+            this.forget(task);
+            return;
+        }
         if (task.terminalUpdate !== null) {
             await task.terminalUpdate;
             return;

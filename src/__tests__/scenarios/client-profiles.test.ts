@@ -85,12 +85,13 @@ const FORK_SESSION_META_CODEX_KEYS = ["modelKnownInCatalog"];
 /**
  * fork: the additions the adapter sends to every client, whatever its profile. They are not part of
  * the baseline, so the comparison removes them from the recording: the editor capability
- * advertisement, the `modelKnownInCatalog` bit of the session responses, and the MCP startup
- * status notification. The AIR goldens keep them.
+ * advertisement, the `modelKnownInCatalog` bit of the session responses, the MCP startup
+ * status notification, and the background activity snapshot. The AIR goldens keep them.
  */
 function withoutForkAdditions(messages: RecordedMessage[]): RecordedMessage[] {
     return messages.flatMap((message): RecordedMessage[] => {
-        if (message.method === "_universe/mcp_server_status") return [];
+        if (message.method === "_universe/mcp_server_status"
+            || message.method === "_universe/background_activity") return [];
         const params = message.params as Record<string, any>;
         if (message.direction !== "response") return [message];
         if (message.method === "initialize") {

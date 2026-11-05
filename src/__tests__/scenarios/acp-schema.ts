@@ -55,6 +55,19 @@ const EXTENSION_NOTIFICATION_SCHEMAS: Record<string, object> = {
             },
         },
     },
+    // fork: the background activity snapshot the editor uses to keep a session
+    // alive after its prompt returned, see `BACKGROUND_ACTIVITY_METHOD` in
+    // `src/ACPSessionConnection.ts`.
+    "_universe/background_activity": {
+        type: "object",
+        required: ["sessionId", "backgroundTasks", "autonomousTurn"],
+        additionalProperties: false,
+        properties: {
+            sessionId: {type: "string"},
+            backgroundTasks: {type: "integer", minimum: 0},
+            autonomousTurn: {type: "boolean"},
+        },
+    },
     "_auth/status_update": {
         type: "object",
         required: ["authStatus"],

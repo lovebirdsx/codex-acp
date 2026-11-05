@@ -3169,9 +3169,9 @@ describe('ACP server test', { timeout: 40_000 }, () => {
             action: "clear",
         })).resolves.toEqual({});
 
-        expect(setGoalSpy).toHaveBeenCalledWith("session-id", "Replace the objective", undefined, expect.any(Function));
+        expect(setGoalSpy).toHaveBeenCalledWith("session-id", "Replace the objective", expect.any(Function), expect.any(Function));
         expect(setStatusSpy).toHaveBeenNthCalledWith(1, "session-id", "paused");
-        expect(resumeGoalSpy).toHaveBeenCalledWith("session-id", undefined, expect.any(Function));
+        expect(resumeGoalSpy).toHaveBeenCalledWith("session-id", expect.any(Function), expect.any(Function));
         expect(clearGoalSpy).toHaveBeenCalledWith("session-id");
         expect(getGoalSpy).toHaveBeenCalledTimes(2);
         expect(turnStartSpy).toHaveBeenCalledTimes(2);

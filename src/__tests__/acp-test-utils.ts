@@ -19,6 +19,7 @@ import {CodexSubagentEventRouter} from "../subagents/CodexSubagentEventRouter";
 import {CodexEventHandler} from "../CodexEventHandler";
 import type {AccountUpdatedNotification} from "../app-server/v2";
 import {CodexBackgroundTerminalTasks} from "../async-tasks/CodexBackgroundTerminalTasks";
+import {BackgroundActivity} from "../BackgroundActivity";
 import {CodexSessionCompactions} from "../CodexSessionCompactions";
 import {AUTH_STATUS_UPDATE_METHOD} from "../AuthStatusMeta";
 import {ClientCapabilities} from "../tool-calls/ClientCapabilities";
@@ -450,6 +451,12 @@ export function createTestSessionState(overrides?: Partial<SessionState>): Sessi
             sessionId,
             {} as CodexAppServerClient,
             new ACPSessionConnection({notify: vi.fn(), request: vi.fn()} as AcpClientConnection, sessionId),
+        ),
+        backgroundActivity: new BackgroundActivity(
+            new ACPSessionConnection({notify: vi.fn(), request: vi.fn()} as AcpClientConnection, sessionId),
+            () => 0,
+            async () => {},
+            {enabled: false},
         ),
         ...overrides,
     };

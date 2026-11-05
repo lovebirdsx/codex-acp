@@ -4,7 +4,7 @@ import type {ThreadItem} from "../../app-server/v2";
 import {ACPSessionConnection, type UpdateSessionEvent} from "../../ACPSessionConnection";
 import type {CodexAppServerClient} from "../../CodexAppServerClient";
 import type {CodexConnection} from "../../CodexJsonRpcConnection";
-import {CodexBackgroundTerminalTasks} from "../../async-tasks/CodexBackgroundTerminalTasks";
+import {CodexBackgroundTerminalTasks, type TerminalState} from "../../async-tasks/CodexBackgroundTerminalTasks";
 import {ASYNC_TASK_STOP_METHOD} from "../../async-tasks/AsyncTaskExtension";
 import {CodexSubagentEventRouter} from "../../subagents/CodexSubagentEventRouter";
 import type {
@@ -566,11 +566,94 @@ describe("Codex background terminal tasks", () => {
         expect(fixture.terminate).not.toHaveBeenCalled();
         expect(fixture.updates).toEqual([]);
     });
+
+    it("counts only background tasks that are confirmed and still running", async () => {
+        const fixture = createFixture();
+        fixture.list.mockResolvedValue(page([terminal()]));
+        const item = command();
+
+        await fixture.tasks.handleNotification(started(item), "thread-1");
+        expect(fixture.tasks.liveTaskCount).toBe(0);
+
+        await fixture.tasks.sync();
+        expect(fixture.tasks.liveTaskCount).toBe(1);
+
+        await fixture.tasks.handleNotification(
+            completed({...item, status: "failed", exitCode: 1}),
+            "thread-1",
+        );
+        expect(fixture.tasks.liveTaskCount).toBe(0);
+    });
+
+    it("reports a background task becoming live and ending", async () => {
+        const events: Array<[TerminalState | undefined, boolean]> = [];
+        const fixture = createFixture(true, undefined, (ended, wake) => events.push([ended, wake]));
+        fixture.list.mockResolvedValue(page([terminal()]));
+
+        await fixture.tasks.sync();
+        expect(events).toEqual([[undefined, false]]);
+
+        await fixture.tasks.handleNotification(
+            completed({...command(), status: "completed", exitCode: 0}),
+            "thread-1",
+        );
+        expect(events).toEqual([[undefined, false], ["completed", true]]);
+    });
+
+    it("does not wake the model when the user stops a task", async () => {
+        const events: Array<[TerminalState | undefined, boolean]> = [];
+        const fixture = createFixture(true, undefined, (ended, wake) => events.push([ended, wake]));
+        fixture.list.mockResolvedValue(page([terminal()]));
+        fixture.terminate.mockResolvedValue({terminated: true});
+        await fixture.tasks.sync();
+        events.length = 0;
+
+        await fixture.tasks.stop("command-1");
+
+        expect(events).toEqual([["stopped", false]]);
+    });
+
+    it("does not wake the model when the app-server exit finishes every task", async () => {
+        const events: Array<[TerminalState | undefined, boolean]> = [];
+        const fixture = createFixture(true, undefined, (ended, wake) => events.push([ended, wake]));
+        fixture.list.mockResolvedValue(page([terminal()]));
+        await fixture.tasks.sync();
+        events.length = 0;
+
+        await fixture.tasks.finishAll("failed");
+
+        expect(events).toEqual([["failed", false]]);
+    });
+
+    it("reports a task that disappears from the terminal list as stopped", async () => {
+        const events: Array<[TerminalState | undefined, boolean]> = [];
+        const fixture = createFixture(true, undefined, (ended, wake) => events.push([ended, wake]));
+        fixture.list.mockResolvedValueOnce(page([terminal()]));
+        await fixture.tasks.sync();
+        events.length = 0;
+
+        fixture.list.mockResolvedValue(page([]));
+        await fixture.tasks.sync();
+
+        expect(events).toEqual([["stopped", true]]);
+    });
+
+    it("tracks a background task without sending AIR updates to a non-AIR client", async () => {
+        const fixture = createFixture(true, undefined, undefined, false);
+        fixture.list.mockResolvedValue(page([terminal()]));
+
+        await fixture.tasks.sync();
+
+        expect(fixture.tasks.liveTaskCount).toBe(1);
+        expect(fixture.updates).toEqual([]);
+    });
 });
 
 function createFixture(
     enabled = true,
     beforeUpdate?: (update: UpdateSessionEvent) => void | Promise<void>,
+    onTasksChanged?: (ended: TerminalState | undefined, wake: boolean) => void,
+    publishAirUpdates = enabled,
 ) {
     const updates: UpdateSessionEvent[] = [];
     const list = vi.fn<() => Promise<ThreadBackgroundTerminalsListResponse>>();
@@ -591,7 +674,14 @@ function createFixture(
         updates,
         list,
         terminate,
-        tasks: new CodexBackgroundTerminalTasks(enabled, "thread-1", appServer, session),
+        tasks: new CodexBackgroundTerminalTasks(
+            enabled,
+            "thread-1",
+            appServer,
+            session,
+            publishAirUpdates,
+            onTasksChanged,
+        ),
     };
 }
 

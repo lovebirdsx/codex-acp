@@ -26,6 +26,7 @@ import {
 } from "./CodexThreadErrors";
 import {type CodexConnection, startCodexConnection} from "./CodexJsonRpcConnection";
 import {type AcpClientConnection, ACPSessionConnection, type UpdateSessionEvent} from "./ACPSessionConnection";
+import {BackgroundActivity} from "./BackgroundActivity";
 import type {InputModality, ReasoningEffort, ServerNotification} from "./app-server";
 import type {
     Account,
@@ -255,6 +256,7 @@ export interface SessionState {
     titleGen?: TitleGenerator;
     subagents: CodexSubagentEventRouter;
     asyncTasks: CodexBackgroundTerminalTasks;
+    backgroundActivity: BackgroundActivity;
     compactions: CodexSessionCompactions;
     toolCallReports: ToolCallReports;
 }
@@ -602,11 +604,14 @@ export class CodexAcpServer {
                     const turnCompleted = await this.runWithProcessCheck(() => this.codexAcpClient.setGoal(
                         sessionState.sessionId,
                         objective,
-                        undefined,
+                        (turnId) => sessionState.backgroundActivity.noteAutonomousTurnStarted(turnId),
                         (goal) => {
                             updatedGoal = goal;
                         },
                     ));
+                    if (turnCompleted !== null) {
+                        sessionState.backgroundActivity.observeRootTurnCompleted(turnCompleted.turn.id);
+                    }
                     if (turnCompleted === null && updatedGoal !== null) {
                         await this.startGoalContinuationIfCurrent(
                             sessionState,
@@ -624,11 +629,14 @@ export class CodexAcpServer {
                     let updatedGoal: ThreadGoal | null = null;
                     const turnCompleted = await this.runWithProcessCheck(() => this.codexAcpClient.resumeGoal(
                         sessionState.sessionId,
-                        undefined,
+                        (turnId) => sessionState.backgroundActivity.noteAutonomousTurnStarted(turnId),
                         (goal) => {
                             updatedGoal = goal;
                         },
                     ));
+                    if (turnCompleted !== null) {
+                        sessionState.backgroundActivity.observeRootTurnCompleted(turnCompleted.turn.id);
+                    }
                     if (updatedGoal !== null && this.sessionPublishIsCurrent(sessionState, sessionGeneration)) {
                         await this.publishGoalSnapshot(sessionState, toThreadGoalSnapshot(updatedGoal), false);
                     }
@@ -862,6 +870,7 @@ export class CodexAcpServer {
         const sessionMcpServers = this.resolveSessionMcpServers(requestedMcpServers, operation === "resume");
         const currentModel = this.findCurrentModel(models, currentModelId);
         const currentModelSupportsFast = modelSupportsFast(currentModel);
+        const activity = this.createSessionActivity(sessionId);
         const sessionState: SessionState = {
             sessionId: sessionId,
             currentModelId: currentModelId,
@@ -898,7 +907,8 @@ export class CodexAcpServer {
                 new ACPSessionConnection(this.connection, sessionId),
                 childSessionId => this.reportingConnection.reports.releaseOpen(childSessionId),
             ),
-            asyncTasks: this.createAsyncTasks(sessionId),
+            asyncTasks: activity.asyncTasks,
+            backgroundActivity: activity.backgroundActivity,
             compactions: new CodexSessionCompactions(),
             toolCallReports: this.reportingConnection.reports,
         };
@@ -1075,17 +1085,37 @@ export class CodexAcpServer {
         return a === b;
     }
 
-    private createAsyncTasks(sessionId: string): CodexBackgroundTerminalTasks {
-        return new CodexBackgroundTerminalTasks(
-            clientSupportsAirCapability(this.clientCapabilities, AIR_ASYNC_TASKS_KEY),
+    private createSessionActivity(sessionId: string): {
+        asyncTasks: CodexBackgroundTerminalTasks;
+        backgroundActivity: BackgroundActivity;
+    } {
+        const session = new ACPSessionConnection(this.connection, sessionId);
+        const airAsyncTasks = clientSupportsAirCapability(this.clientCapabilities, AIR_ASYNC_TASKS_KEY);
+        // Non-AIR clients (the editor) receive the background activity snapshot.
+        // AIR clients keep their async task cards and their previous tracking.
+        const trackTerminals = !this.capabilities.airClient || airAsyncTasks;
+        let backgroundActivity: BackgroundActivity | null = null;
+        const asyncTasks = new CodexBackgroundTerminalTasks(
+            trackTerminals,
             sessionId,
             this.codexAcpClient.appServerClient,
-            new ACPSessionConnection(this.connection, sessionId),
+            session,
+            airAsyncTasks,
+            (ended, wake) => backgroundActivity?.onTasksChanged(ended, wake),
         );
+        backgroundActivity = new BackgroundActivity(
+            session,
+            () => asyncTasks.liveTaskCount,
+            () => asyncTasks.reconcile(),
+            {enabled: !this.capabilities.airClient},
+        );
+        return {asyncTasks, backgroundActivity};
     }
 
     private installSessionState(sessionState: SessionState): void {
-        this.sessions.get(sessionState.sessionId)?.asyncTasks.clear();
+        const previous = this.sessions.get(sessionState.sessionId);
+        previous?.backgroundActivity.dispose();
+        previous?.asyncTasks.clear();
         this.sessions.set(sessionState.sessionId, sessionState);
     }
 
@@ -1128,7 +1158,9 @@ export class CodexAcpServer {
             });
             throw err;
         }
-        await this.getSessionState(sessionId).asyncTasks.reconcile();
+        const loadedSession = this.getSessionState(sessionId);
+        await loadedSession.asyncTasks.reconcile();
+        await loadedSession.backgroundActivity.refresh({force: true});
         // A load response means "the replay is complete"; a late rename echo
         // from a still-running title generation would arrive after it.
         await previousTitleGen?.waitForIdle(TITLE_GENERATION_SETTLE_TIMEOUT_MS);
@@ -1152,6 +1184,9 @@ export class CodexAcpServer {
         }
         logger.log("Resuming session...", {sessionId: params.sessionId});
         const [sessionId, modelState, modeState] = await this.getOrCreateSession(params);
+        const resumedSession = this.getSessionState(sessionId);
+        await resumedSession.asyncTasks.reconcile();
+        await resumedSession.backgroundActivity.refresh({force: true});
 
         logger.log("Session resumed", {
             sessionId: sessionId,
@@ -1213,8 +1248,15 @@ export class CodexAcpServer {
 
         try {
             if (sessionState) {
-                await this.interruptSessionTurn(sessionState, "Close", true);
-                sessionState.asyncTasks.clear();
+                // Stop the reporter before the await. The session leaves the map
+                // in the finally below, so a failed interrupt must not leave its
+                // poll timer running against a closed session.
+                sessionState.backgroundActivity.dispose();
+                try {
+                    await this.interruptSessionTurn(sessionState, "Close", true);
+                } finally {
+                    sessionState.asyncTasks.clear();
+                }
             } else {
                 logger.log("Close request received for unknown local session", {sessionId: params.sessionId});
             }
@@ -1408,6 +1450,7 @@ export class CodexAcpServer {
                     });
                     session.authProvider = replacement.getModelProvider();
                     session.asyncTasks.refresh();
+                    await session.backgroundActivity.refresh({force: true});
                     logger.log("Resumed session after provider restart", {sessionId: session.sessionId});
                 } catch (error) {
                     resumeErrors.push(error);
@@ -1984,13 +2027,14 @@ export class CodexAcpServer {
                 && currentGoal.objective === expectedGoal.objective
                 && currentGoal.createdAt === expectedGoal.createdAt
                 && this.goalControlGenerations.get(sessionState.sessionId) === goalControlGeneration;
-        });
+        }, true);
     }
 
     private async startNewTurnFromExternalPrompt(
         params: acp.PromptRequest,
         source: string,
         canStart: () => Promise<boolean> = async () => true,
+        autonomous = false,
     ): Promise<boolean> {
         // A prompt can outlive its turn while post-turn cleanup runs. Starting a
         // control-triggered turn during that window would run two prompts on the
@@ -2013,7 +2057,7 @@ export class CodexAcpServer {
                 // steer immediately ("a turn was started") and let prompt() finish the
                 // turn in the background.
                 resolve(true);
-            });
+            }, autonomous);
             promptDone.then(
                 (response) => {
                     if (!turnStarted && response.stopReason === "cancelled") {
@@ -2509,6 +2553,7 @@ export class CodexAcpServer {
         const sessionMcpServers = this.resolveSessionMcpServers(requestedMcpServers, true);
         const currentModel = this.findCurrentModel(models, currentModelId);
         const currentModelSupportsFast = modelSupportsFast(currentModel);
+        const activity = this.createSessionActivity(sessionId);
         const sessionState: SessionState = {
             sessionId: sessionId,
             currentModelId: currentModelId,
@@ -2545,7 +2590,8 @@ export class CodexAcpServer {
                 new ACPSessionConnection(this.connection, sessionId),
                 childSessionId => this.reportingConnection.reports.releaseOpen(childSessionId),
             ),
-            asyncTasks: this.createAsyncTasks(sessionId),
+            asyncTasks: activity.asyncTasks,
+            backgroundActivity: activity.backgroundActivity,
             compactions: new CodexSessionCompactions(),
             toolCallReports: this.reportingConnection.reports,
         };
@@ -3670,6 +3716,7 @@ export class CodexAcpServer {
         params: acp.PromptRequest,
         signal?: AbortSignal,
         onTurnStarted?: () => void,
+        autonomous = false,
     ): Promise<acp.PromptResponse> {
         if (this.providerUpdate !== null) {
             await this.providerUpdate;
@@ -3725,6 +3772,7 @@ export class CodexAcpServer {
             return this.cancelledPromptResponse(sessionState);
         };
 
+        sessionState.backgroundActivity.promptStarted(autonomous);
         try {
             const promptEventHandler = new CodexEventHandler(
                 this.connection,
@@ -3761,9 +3809,15 @@ export class CodexAcpServer {
             };
             await this.codexAcpClient.subscribeToSessionEvents(params.sessionId,
                 async (event) => {
+                    sessionState.backgroundActivity.observeRootEvent(event);
                     await observeInteraction(event);
                     if (!promptNotificationsActive) {
                         await promptEventHandler.handleSessionScopedNotification(event);
+                        // Task and child callbacks refresh the reporter themselves;
+                        // only a turn boundary can change the autonomous latch here.
+                        if (event.method === "turn/started") {
+                            void sessionState.backgroundActivity.refresh();
+                        }
                         return;
                     }
                     const completesActiveTurn = event.method === "turn/completed"
@@ -3775,6 +3829,9 @@ export class CodexAcpServer {
                         // the causal boundary so a queued late error cannot enter the completed turn's buffer.
                         promptNotificationsActive = false;
                     }
+                    if (event.method === "turn/started") {
+                        void sessionState.backgroundActivity.refresh();
+                    }
                 },
                 approvalHandler,
                 elicitationHandler,
@@ -3784,7 +3841,10 @@ export class CodexAcpServer {
                 // Fork addition: the work of a sub-agent, for a client that reads the trail
                 // without native subagent sessions (universe-editor).
                 this.capabilities.subagentTranscript
-                    ? event => promptEventHandler.handleChildTranscript(event)
+                    ? event => {
+                        sessionState.backgroundActivity.observeChildEvent(event);
+                        return promptEventHandler.handleChildTranscript(event);
+                    }
                     : undefined);
 
             if (activePrompt.signal.aborted) {
@@ -4141,6 +4201,10 @@ export class CodexAcpServer {
             }
             throw err;
         } finally {
+            sessionState.backgroundActivity.promptFinished(
+                autonomous,
+                activePrompt.currentTurn?.turnId ?? null,
+            );
             // The app-server subscription is session-scoped and outlives this prompt. Flip routing before
             // awaiting disposal so queued late notifications cannot enter prompt-local buffers.
             promptNotificationsActive = false;
@@ -4305,6 +4369,12 @@ export class CodexAcpServer {
                 await session.asyncTasks.finishAll(state);
             } catch (error) {
                 logger.error(`Failed to finish background terminal tasks ${reason}`, error);
+            } finally {
+                session.backgroundActivity.reset();
+                // The reporter resets its state without touching the dedup
+                // baseline, so force one final snapshot: the client must learn
+                // that nothing is alive anymore after the process died.
+                void session.backgroundActivity.refresh({force: true});
             }
         }
     }

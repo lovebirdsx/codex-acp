@@ -423,3 +423,14 @@
     }
   ]
 }
+{
+  "method": "notify",
+  "args": [
+    "_universe/background_activity",
+    {
+      "sessionId": "session-1",
+      "backgroundTasks": 0,
+      "autonomousTurn": false
+    }
+  ]
+}
