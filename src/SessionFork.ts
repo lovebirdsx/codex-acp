@@ -68,8 +68,9 @@ export async function forkSession(
  * anchor into codex's fork knobs: the turn just before the anchor turn becomes
  * `lastTurnId`; an anchor in the first turn means the fork keeps no turns, which
  * codex cannot express as a fork point, so the forked thread is reverted to
- * before that first turn instead. An anchor that is not found forks from the
- * tip, like an absent id.
+ * before that first turn instead. An absent id forks from the tip, but an id
+ * that cannot be located is refused like Claude's anchored fork rather than
+ * silently degraded into a whole-session copy.
  */
 async function resolveRewindForkPoint(
     request: acp.ForkSessionRequest,
@@ -81,11 +82,16 @@ async function resolveRewindForkPoint(
     const turns = history.thread.turns;
     const index = turns.findIndex(turn => turn.items.some(item =>
         item.type === "userMessage" && (item.clientId === messageId || item.id === messageId)));
-    if (index < 0) return {};
+    const notFound = () => RequestError.invalidParams(
+        {messageId},
+        `Fork point message ${messageId} was not found in session ${request.sessionId}`,
+    );
     const anchor = turns[index];
-    if (index === 0) return anchor === undefined ? {} : {beforeTurnId: anchor.id};
+    if (index < 0 || anchor === undefined) throw notFound();
+    if (index === 0) return {beforeTurnId: anchor.id};
     const previous = turns[index - 1];
-    return previous === undefined ? {} : {lastTurnId: previous.id};
+    if (previous === undefined) throw notFound();
+    return {lastTurnId: previous.id};
 }
 
 function readForkRewindTo(request: acp.ForkSessionRequest): string | undefined {
